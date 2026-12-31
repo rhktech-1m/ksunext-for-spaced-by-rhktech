@@ -1,0 +1,415 @@
+  name: Build spaced kernel (rhktech)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: Kernel source URL
+        default: https://github.com/realme-mt6781-dev/kernel_realme_spaced
+        required: true
+      kernel_branch:
+        description: Branch (khali = default branch)
+        default: ""
+      defconfig:
+        description: Defconfig, arch/arm64/configs er vitorer path (khali = auto)
+        default: spaced_defconfig
+      sublevel:
+        description: Version e dekhanor sublevel (khali = source er ta)
+        default: ""
+      root:
+        description: Kon root
+        type: choice
+        options: [kernelsu-next, resukisu]
+        default: kernelsu-next
+      ksu_ref:
+        description: Branch/tag (khali = auto)
+        default: ""
+      nongki_ref:
+        description: SUSFS 4.19 patch repo er branch/tag/commit (khali = default)
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      KBUILD_BUILD_USER: built-by
+      KBUILD_BUILD_HOST: rhktech
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev zip cpio \
+            python2 device-tree-compiler unifdef
+          mkdir -p "$HOME/py2"
+          ln -sf /usr/bin/python2 "$HOME/py2/python"
+          echo "$HOME/py2" >> "$GITHUB_PATH"
+
+      - name: Get sources and toolchain
+        env:
+          REPO: ${{ inputs.kernel_repo }}
+          BRANCH: ${{ inputs.kernel_branch }}
+          NONGKI_REF: ${{ inputs.nongki_ref }}
+        run: |
+          git clone --depth=1 ${BRANCH:+-b "$BRANCH"} "$REPO" kernel
+          git clone --depth=1 https://github.com/realme-mt6781-dev/proton-clang clang
+          clang/bin/clang --version || { echo "::error::clang/bin/clang chole na"; ls clang; exit 1; }
+          git clone https://github.com/JackA1ltman/NonGKI_Kernel_Build_2nd nongki
+          if [ -n "$NONGKI_REF" ]; then git -C nongki checkout "$NONGKI_REF"; fi
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          # kernel code onno branch ba subfolder e thakle khuje ber kora
+          find_root() {
+            find "$1" -maxdepth 3 -name Makefile -not -path '*/.git/*' | while read -r m; do
+              if grep -q '^VERSION = 4' "$m" && grep -q '^PATCHLEVEL = 19' "$m"; then dirname "$m"; fi
+            done | head -n 1
+          }
+          R=$(find_root kernel)
+          if [ -z "$R" ]; then
+            echo "Default branch e source nai. Files:"; ls -la kernel
+            echo "Branches:"; git ls-remote --heads "$REPO"
+            for b in $(git ls-remote --heads "$REPO" | sed 's|.*refs/heads/||'); do
+              rm -rf kernel
+              git clone -q --depth=1 -b "$b" "$REPO" kernel
+              R=$(find_root kernel)
+              if [ -n "$R" ]; then echo "Branch paoa geche: $b"; break; fi
+            done
+          fi
+          [ -n "$R" ] || { echo "::error::Ei repo te 4.19 kernel source paoa jayni"; exit 1; }
+          if [ "$R" != kernel ]; then mv "$R" kernel-src; rm -rf kernel; mv kernel-src kernel; fi
+          head -n 4 kernel/Makefile
+
+      - name: Pick defconfig
+        env:
+          INPUT: ${{ inputs.defconfig }}
+        run: |
+          cd kernel/arch/arm64/configs
+          if [ -n "$INPUT" ]; then
+            D="$INPUT"
+          else
+            D=$(find . -type f \( -iname '*spaced*' -o -iname '*6781*' \) | sed 's|^\./||')
+          fi
+          if [ "$(echo "$D" | grep -c .)" != 1 ] || [ ! -f "$D" ]; then
+            echo "::error::Defconfig auto pawa jayni. Nicher list theke ekta input e dao."
+            find . -type f | sort
+            exit 1
+          fi
+          echo "DEFCONFIG=$D" >> "$GITHUB_ENV"
+
+      - name: Remove old KernelSU-Next / SUSFS
+        working-directory: kernel
+        run: |
+          rm -rf KernelSU KernelSU-Next drivers/kernelsu
+          sed -i '/kernelsu/d' drivers/Makefile drivers/Kconfig
+          U=$( (grep -rhoE 'CONFIG_KSU[A-Z0-9_]*' --include='*.[ch]' . || true) | sort -u | sed 's/^/-U/')
+          if [ -n "$U" ]; then
+            (grep -rlE 'CONFIG_KSU' --include='*.[ch]' . || true) | while read -r f; do
+              unifdef -m $U "$f" || [ $? -eq 1 ]
+            done
+          fi
+          rm -f fs/susfs.c fs/sus_su.c include/linux/susfs*.h include/linux/sus_su.h
+          sed -i -E '/susfs|sus_su/d' fs/Makefile
+          (grep -rnE 'ksu_|susfs_' --include='*.[ch]' . || true) | tee ../leftover.txt
+
+      - name: Add root (KernelSU-Next / ReSukiSU)
+        working-directory: kernel
+        env:
+          ROOT: ${{ inputs.root }}
+          REF: ${{ inputs.ksu_ref }}
+        run: |
+          SUSFS=true
+          if [ "$ROOT" = resukisu ]; then
+            REPO=Baka-SU/BakaSU; SCRIPT=main; REF=${REF:-main}
+          else
+            REPO=KernelSU-Next/KernelSU-Next; SCRIPT=next
+            refs=$(git ls-remote --heads --tags https://github.com/$REPO | sed -E 's|.*refs/(heads\|tags)/||')
+            if [ -z "$REF" ]; then
+              REF=$(echo "$refs" | grep -i susfs | grep -iE 'legacy' | sort -V | tail -n1 || true)
+              if [ -z "$REF" ]; then
+                REF=legacy; SUSFS=false
+                echo "::warning::KernelSU-Next e 4.19 er SUSFS branch nai, SUSFS chara build hobe"
+              fi
+            fi
+            # vul naam dile setup.sh chupchap default branch ney, tai age check
+            echo "$refs" | grep -qxF "$REF" || { echo "::error::$REF nai"; echo "$refs"; exit 1; }
+          fi
+          curl -fLSs https://raw.githubusercontent.com/$REPO/$SCRIPT/kernel/setup.sh | bash -s "$REF"
+          echo "SUSFS=$SUSFS" >> "$GITHUB_ENV"
+          echo "REF_USED=$REF" >> "$GITHUB_ENV"
+
+      - name: Apply SUSFS
+        if: env.SUSFS == 'true'
+        timeout-minutes: 10
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          patch -p1 --batch --forward --no-backup-if-mismatch < ../nongki/Patches/Patch/susfs_patch_to_4.19.patch 2>&1 | tee ../patch.log || true
+          cat > ../fix.py <<'PY'
+          import os, re, sys, pathlib
+
+          def edit(path, fn):
+              p = pathlib.Path(path); p.write_text(fn(p.read_text(errors="surrogateescape")), errors="surrogateescape")
+
+          def before(s, anchor, text):
+              if s.count(anchor) != 1:
+                  sys.exit("FIX FAIL: anchor paoa jayni: " + anchor)
+              return s.replace(anchor, text + anchor)
+
+          def namespace(s):
+              if "<linux/susfs_def.h>" not in s:
+                  s = before(s, '#include "pnode.h"',
+                             "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n\n")
+              if "susfs_is_sdcard_android_data_not_decrypted;" not in s.split("sysctl_mount_max")[0]:
+                  s = before(s, "/* Maximum number of mounts in a mount namespace */",
+                             "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+                             "extern bool susfs_is_current_ksu_domain(void);\n"
+                             "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n"
+                             "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
+                             "#endif\n\n")
+              return s
+
+          def task_mmu(s):
+              if "<linux/susfs_def.h>" not in s:
+                  s = before(s, "#include <asm/elf.h>",
+                             "#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+                             "#include <linux/susfs_def.h>\n#endif\n")
+              i = s.find("static int show_smaps_rollup(")
+              m = re.compile(r"^[ \t]+smap_gather_stats\(vma,[^;]*\);\n", re.M).search(s, i) if i >= 0 else None
+              if not m:
+                  sys.exit("FIX FAIL: show_smaps_rollup:\n" + s[max(i, 0):max(i, 0) + 2500])
+              guard = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+                       "\t\tif (!(vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))))\n"
+                       "#endif\n")
+              return s[:m.start()] + guard + s[m.start():]
+
+          def fdinfo(s):
+              m = re.search(r'^\t+seq_printf\(m, "inotify wd:.*?\);\n', s, re.M | re.S)
+              mask = m and re.search(r"s_dev,\s*([^,;]+?)\s*(?:,|\);)", m.group(0))
+              if not mask:
+                  sys.exit("FIX FAIL: inotify_fdinfo seq_printf paoa jayni")
+              rej = pathlib.Path("fs/notify/fdinfo.c.rej").read_text()
+              block, on = [], False
+              for line in rej.splitlines():
+                  if line.startswith("+") and not line.startswith("+++"):
+                      block.append(line[1:])
+              text = "\n".join(block).replace("inotify_mark_user_mask(mark)", mask.group(1)) + "\n"
+              return s[:m.start()] + text + s[m.start():]
+
+          fixers = {"fs/namespace.c.rej": namespace, "fs/proc/task_mmu.c.rej": task_mmu,
+                    "fs/notify/fdinfo.c.rej": fdinfo}
+          rejects = [os.path.relpath(os.path.join(d, f)) for d, _, fs in os.walk(".") for f in fs if f.endswith(".rej")]
+          unknown = [r for r in rejects if r not in fixers]
+          if unknown:
+              for r in unknown:
+                  print("===== REJECT", r); print(open(r).read())
+              sys.exit("FIX FAIL: notun reject")
+          for r in rejects:
+              edit(r[:-4], fixers[r]); pathlib.Path(r).rename(r + ".fixed")
+              print("fixed", r[:-4])
+          PY
+          echo "--- fix.py shuru"
+          python3 -u ../fix.py 2>&1 | tee -a ../patch.log
+          echo "--- inline hook shuru"
+          bash ../nongki/Patches/susfs_inline_hook_patches.sh < /dev/null 2>&1 | tee -a ../patch.log
+          echo "--- SUSFS shesh"
+
+      - name: Set sublevel
+        working-directory: kernel
+        env:
+          SUB: ${{ inputs.sublevel }}
+        run: |
+          if [ -n "$SUB" ]; then sed -i "s/^SUBLEVEL = .*/SUBLEVEL = $SUB/" Makefile; fi
+
+      - name: Configure
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip "$DEFCONFIG"
+          rm -f localversion*
+          touch .scmversion
+          scripts/config --file out/.config --set-str LOCALVERSION "-gaming+" -d LOCALVERSION_AUTO
+          scripts/config --file out/.config -e KSU -e CPU_FREQ_GOV_PERFORMANCE -e CPU_FREQ_GOV_SCHEDUTIL -e TCP_CONG_ADVANCED -e TCP_CONG_BBR
+          if [ "$SUSFS" = true ]; then
+            scripts/config --file out/.config -d KSU_MANUAL_HOOK -d KSU_TRACEPOINT_HOOK -e KSU_SUSFS
+          else
+            scripts/config --file out/.config -e KPROBES -e KPROBE_EVENTS -e KALLSYMS
+          fi
+          make O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip olddefconfig
+          # dorkari option on na hole build bondho
+          need=KSU
+          if [ "$SUSFS" = true ]; then need="KSU KSU_SUSFS"; else need="KSU KPROBES"; fi
+          for o in $need; do
+            grep -q "^CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o on hoyni"; exit 1; }
+          done
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          set -o pipefail
+          make -k -j"$(nproc)" O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS=-Wno-error 2>&1 | tee ../build.log
+
+      - name: Package
+        run: |
+          B=kernel/out/arch/arm64/boot
+          for f in Image.gz-dtb Image.gz Image; do
+            if [ -f "$B/$f" ]; then cp "$B/$f" ak3/; FOUND=1; break; fi
+          done
+          [ -n "$FOUND" ] || { echo "::error::Kernel image nai"; exit 1; }
+          cp anykernel/anykernel.sh ak3/
+          rm -rf ak3/.git ak3/.github
+
+      - name: Make release files
+        run: |
+          mkdir -p mod dist
+          cat > mod/module.prop <<'EOF_M'
+          id=gameboost
+          name=Narzo 50 Game Boost
+          version=4.19.191-gaming+
+          versionCode=5
+          author=@rhktech
+          description=Game ba video editor khulle CPU/GPU performance mode, bondho korle ager moto
+          EOF_M
+          cat > mod/service.sh <<'EOF_S'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          SAVE=/data/local/tmp/gameboost.saved
+          MAX_TEMP=450   # 45.0 C er upore gele boost off
+          COOL_TEMP=420  # 42.0 C e namle abar on
+          on=0; hot=0
+
+          notify() {
+            su 2000 -c "cmd notification post -t 'rhktech Kernel' gameboost '$1'" >/dev/null 2>&1
+          }
+          nodes() {
+            ls /sys/devices/system/cpu/cpufreq/policy*/scaling_governor \
+               /sys/class/devfreq/*mali*/governor 2>/dev/null
+          }
+          boost() {
+            : > $SAVE
+            for n in $(nodes); do
+              echo "$n $(cat $n)" >> $SAVE
+              echo performance > $n 2>/dev/null
+            done
+            # game er somoy CPU min = max (A55 2000, A76 2050 MHz)
+            for p in /sys/devices/system/cpu/cpufreq/policy*; do
+              echo "$p/scaling_min_freq $(cat $p/scaling_min_freq)" >> $SAVE
+              cat $p/cpuinfo_max_freq > $p/scaling_max_freq 2>/dev/null
+              cat $p/cpuinfo_max_freq > $p/scaling_min_freq 2>/dev/null
+            done
+            # MediaTek GPU ke sorbochcho freq e lock
+            if [ -w /proc/gpufreqv2/fix_target_opp_index ]; then
+              echo 0 > /proc/gpufreqv2/fix_target_opp_index
+            elif [ -w /proc/gpufreq/gpufreq_opp_freq ]; then
+              f=$(grep -m1 -oE 'freq *= *[0-9]+' /proc/gpufreq/gpufreq_opp_dump | grep -oE '[0-9]+')
+              [ -n "$f" ] && echo "$f" > /proc/gpufreq/gpufreq_opp_freq
+            fi
+            on=1
+            notify "Highest performance mode ON: CPU + GPU max"
+          }
+          restore() {
+            [ -f $SAVE ] && while read -r n g; do echo "$g" > $n 2>/dev/null; done < $SAVE
+            [ -w /proc/gpufreqv2/fix_target_opp_index ] && echo -1 > /proc/gpufreqv2/fix_target_opp_index
+            [ -w /proc/gpufreq/gpufreq_opp_freq ] && echo 0 > /proc/gpufreq/gpufreq_opp_freq
+            on=0
+            notify "Normal mode"
+          }
+
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+
+          while true; do
+            app=$(dumpsys activity activities 2>/dev/null | grep -m1 -E 'topResumedActivity|mResumedActivity' \
+                  | grep -oE '[a-zA-Z0-9_.]+/' | head -n1 | tr -d /)
+            t=$(cat /sys/class/power_supply/battery/temp 2>/dev/null || echo 0)
+            [ "$t" -ge $MAX_TEMP ] && hot=1
+            [ "$t" -le $COOL_TEMP ] && hot=0
+            if [ -n "$app" ] && [ $hot = 0 ] && grep -qxF "$app" $MODDIR/games.txt; then
+              [ $on = 0 ] && boost
+            else
+              [ $on = 1 ] && restore
+            fi
+            sleep 5
+          done
+          EOF_S
+          cat > mod/games.txt <<'EOF_G'
+          com.tencent.ig
+          com.pubg.imobile
+          com.pubg.krmobile
+          com.vng.pubgmobile
+          com.dts.freefireth
+          com.dts.freefiremax
+          com.activision.callofduty.shooter
+          com.mobile.legends
+          com.miHoYo.GenshinImpact
+          com.HoYoverse.hkrpgoversea
+          com.lemon.lvoverseas
+          com.alightcreative.motion
+          com.nexstreaming.app.kinemasterfree
+          com.frontrow.vlog
+          com.camerasideas.instashot
+          com.cyberlink.powerdirector.DRA140225_01
+          com.adobe.premiererush.videoeditor
+          EOF_G
+          (cd mod && zip -q ../dist/rhktech-gameboost.zip module.prop service.sh games.txt)
+          (cd ak3 && zip -qr9 ../dist/rhktech-kernel-spaced-${GITHUB_RUN_NUMBER}.zip . -x README.md)
+          export KVER=$(make -s -C kernel O=out ARCH=arm64 kernelversion | tail -n1) RUN=$GITHUB_RUN_NUMBER
+          export ROOTNAME='${{ inputs.root }}' SUSFS_ST=$([ "$SUSFS" = true ] && echo ✅ || echo ❌)
+          cat > notes.tpl <<'NOTES'
+          # ⚡ rhktech Kernel · spaced
+
+          > **Narzo 50 / Realme 8i** · Linux $KVER · Build #$RUN
+
+          | Feature | Status |
+          |:--|:--:|
+          | 🔐 Root: $ROOTNAME ($REF_USED), built-in | ✅ |
+          | 🕶️ SUSFS | $SUSFS_ST |
+          | 🎮 Auto performance: game + video editor, notification shoho | ✅ |
+          | 🌡️ Thermal protection | ✅ ON |
+
+          ## 📥 Install
+          1. Stock `boot.img` backup rakho
+          2. `rhktech-kernel-*.zip` recovery theke flash koro
+          3. $ROOTNAME manager e `rhktech-gameboost.zip` install kore reboot
+
+          ---
+          *Author: @rhktech · Onno device e flash korben na*
+          NOTES
+          envsubst '$KVER $RUN $ROOTNAME $REF_USED $SUSFS_ST' < notes.tpl > notes.md
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${GITHUB_RUN_NUMBER}" dist/*.zip \
+            --title "⚡ rhktech Kernel v${GITHUB_RUN_NUMBER}" --notes-file notes.md --latest
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spaced-rhktech-kernel
+          path: ak3/*
+          include-hidden-files: true
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs
+          path: |
+            build.log
+            leftover.txt
+            patch.log
+            kernel/fs/namespace.c
+            kernel/fs/proc/task_mmu.c
+            kernel/fs/notify/fdinfo.c
+            kernel/fs/namespace.c.rej*
+            kernel/fs/proc/task_mmu.c.rej*
+            kernel/fs/notify/fdinfo.c.rej*
+          if-no-files-found: ignore
