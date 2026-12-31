@@ -1,4 +1,4 @@
-  name: Build spaced kernel (rhktech)
+name: Build spaced kernel (rhktech)
 
 on:
   workflow_dispatch:
