@@ -123,21 +123,18 @@ jobs:
         run: |
           SUSFS=true
           if [ "$ROOT" = resukisu ]; then
-            REPO=Baka-SU/BakaSU; SCRIPT=main; REF=${REF:-main}
+            REF=${REF:-main}
+            curl -fLSs https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh | bash -s "$REF"
           else
-            REPO=KernelSU-Next/KernelSU-Next; SCRIPT=next
-            refs=$(git ls-remote --heads --tags https://github.com/$REPO | sed -E 's|.*refs/(heads\|tags)/||')
-            if [ -z "$REF" ]; then
-              REF=$(echo "$refs" | grep -i susfs | grep -iE 'legacy' | sort -V | tail -n1 || true)
-              if [ -z "$REF" ]; then
-                REF=legacy; SUSFS=false
-                echo "::warning::KernelSU-Next e 4.19 er SUSFS branch nai, SUSFS chara build hobe"
-              fi
-            fi
-            # vul naam dile setup.sh chupchap default branch ney, tai age check
-            echo "$refs" | grep -qxF "$REF" || { echo "::error::$REF nai"; echo "$refs"; exit 1; }
+            # official legacy te SUSFS nai, tai sidex15 er fork
+            REF=${REF:-legacy-susfs-v2}
+            git clone https://github.com/sidex15/KernelSU-Next KernelSU-Next
+            git -C KernelSU-Next checkout "$REF"
+            ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+            grep -q KSU_SUSFS drivers/kernelsu/Kconfig || { echo "::error::$REF e SUSFS nai"; exit 1; }
           fi
-          curl -fLSs https://raw.githubusercontent.com/$REPO/$SCRIPT/kernel/setup.sh | bash -s "$REF"
           echo "SUSFS=$SUSFS" >> "$GITHUB_ENV"
           echo "REF_USED=$REF" >> "$GITHUB_ENV"
 
@@ -236,9 +233,18 @@ jobs:
           if [ "$SUSFS" = true ]; then
             scripts/config --file out/.config -d KSU_MANUAL_HOOK -d KSU_TRACEPOINT_HOOK -e KSU_SUSFS
           else
-            scripts/config --file out/.config -e KPROBES -e KPROBE_EVENTS -e KALLSYMS
+            scripts/config --file out/.config -e KPROBES -e KRETPROBES -e KPROBE_EVENTS -e KALLSYMS -e KALLSYMS_ALL -e KSU_KPROBES_HOOK
           fi
           make O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip olddefconfig
+          if [ "$SUSFS" != true ]; then
+            # KernelSU-Next er ekta hook mode lagbei
+            hooks() { grep -E '^CONFIG_KSU_(KPROBES|SYSCALL_TABLE|MANUAL)_HOOK=y' out/.config; }
+            if ! hooks; then
+              scripts/config --file out/.config -e KSU_SYSCALL_TABLE_HOOK
+              make O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip olddefconfig
+            fi
+            hooks || { echo "::error::KSUN er hook mode on hoyni"; cat ../KernelSU-Next/kernel/Kconfig drivers/kernelsu/Kconfig 2>/dev/null; exit 1; }
+          fi
           # dorkari option on na hole build bondho
           need=KSU
           if [ "$SUSFS" = true ]; then need="KSU KSU_SUSFS"; else need="KSU KPROBES"; fi
@@ -406,6 +412,8 @@ jobs:
             build.log
             leftover.txt
             patch.log
+            kernel/KernelSU-Next/kernel/Kbuild
+            kernel/KernelSU-Next/kernel/Kconfig
             kernel/fs/namespace.c
             kernel/fs/proc/task_mmu.c
             kernel/fs/notify/fdinfo.c
