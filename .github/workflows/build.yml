@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        root: [resukisu, kernelsu-next, kernelsu-next-official, kernelsu, wildksu, sukisu-ultra, rksu, mksu, kowsu, xxksu]
+        root: [resukisu, rksu, kernelsu, wildksu]
     name: ${{ matrix.root }}
     runs-on: ubuntu-22.04
     env:
@@ -105,7 +105,8 @@ jobs:
           set -o pipefail
           cat > try.sh <<'TRY_END'
           WANT=$1
-          if [ "$WANT" = false ] && [ "$ROOT" = kernelsu-next ]; then ROOT=kernelsu-next-official; fi
+          # ReSukiSU SUSFS chara build hoy na, tai tokhon skip
+          if [ "$WANT" = false ] && [ "$ROOT" = resukisu ]; then echo "::error::resukisu SUSFS fail"; exit 1; fi
           cd kernel
           rm -rf KernelSU KernelSU-Next drivers/kernelsu
           sed -i '/kernelsu/d' drivers/Makefile drivers/Kconfig
@@ -147,6 +148,9 @@ jobs:
           elif [ "$ROOT" = wildksu ]; then
             SUSFS=false
             git clone https://github.com/WildKernels/Wild_KSU Wild_KSU
+            echo "Wild KSU branches ar tags:"; git -C Wild_KSU branch -r; git -C Wild_KSU tag | tail -n 30
+            B=$(git -C Wild_KSU branch -r | grep -iE 'legacy|non.?gki' | head -n1 | sed 's|.*origin/||' || true)
+            if [ -n "$B" ]; then git -C Wild_KSU checkout "$B"; fi
             REF=$(git -C Wild_KSU rev-parse --abbrev-ref HEAD); link_ksu Wild_KSU
           elif [ "$ROOT" = resukisu ]; then
             REF=main
@@ -168,6 +172,8 @@ jobs:
             sed -i 's/susfs_add_try_umount(arg);/do { } while (0); \/* try_umount nai *\//' "$F"
             grep -q KSU_SUSFS drivers/kernelsu/Kconfig || { echo "::error::$REF e SUSFS nai"; exit 1; }
           fi
+          echo "KROOT=$ROOT" >> "$GITHUB_ENV"
+          grep MULTI_MANAGER kernel/out/.config || echo "::warning::multi manager option nai"
           echo "SUSFS=$SUSFS" >> "$GITHUB_ENV"
           echo "REF_USED=$REF" >> "$GITHUB_ENV"
           # SUSFS er cheshta protita variant e
@@ -285,7 +291,27 @@ jobs:
             if [ -f "$B/$f" ]; then cp "$B/$f" ak3/; FOUND=1; break; fi
           done
           [ -n "$FOUND" ] || { echo "::error::Kernel image nai"; exit 1; }
-          cp anykernel/anykernel.sh ak3/
+          cat > ak3/anykernel.sh <<'AK_END'
+          ### AnyKernel3 config: realme Narzo 50 / 8i (spaced)
+          properties() { '
+          kernel.string=rhktech Kernel (spaced) by @rhktech
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AK_END
           rm -rf ak3/.git ak3/.github
           echo "SUSFS=$SUSFS" >> "$GITHUB_ENV"
           echo "REF_USED=$REF" >> "$GITHUB_ENV"
@@ -434,7 +460,7 @@ jobs:
             echo
             echo "| Root | Build | SUSFS |"
             echo "|:--|:--:|:--:|"
-            for r in resukisu kernelsu-next kernelsu-next-official kernelsu wildksu sukisu-ultra rksu mksu kowsu xxksu; do
+            for r in resukisu rksu kernelsu wildksu; do
               if [ -f "dist/rhktech-$r.zip" ]; then
                 if [ "$(cat dist/$r.susfs)" = yes ]; then x=✅; else x=❌; fi
                 echo "| $r | ✅ | $x |"
@@ -443,6 +469,6 @@ jobs:
               fi
             done
             echo
-            echo "Stock boot.img backup rakho. Ekta root zip-i flash koro, tar manager install koro, tarpor gameboost module."
+            echo "Stock boot.img backup rakho. Ekta kernel zip flash koro, tar manager install koro, tarpor gameboost module."
           } > notes.md
           gh release create "v$GITHUB_RUN_NUMBER" dist/*.zip --title "⚡ rhktech Kernel v$GITHUB_RUN_NUMBER" --notes-file notes.md --latest
